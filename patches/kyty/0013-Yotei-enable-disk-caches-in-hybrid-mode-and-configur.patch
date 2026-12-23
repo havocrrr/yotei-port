@@ -1,0 +1,191 @@
+From 0d06f4a8b2374375aabc89c2bb95b587b2fc7cb5 Mon Sep 17 00:00:00 2001
+From: havocrrr <havocrrr@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:19:29 +0000
+Subject: [PATCH] Yotei: enable disk caches in hybrid mode and configurable
+ cache caps
+
+In hybrid mode (kyty_gpu.dll), RendererThread never called
+Loader::SystemContentLoadParamSfo, so PipelineCacheTitleId() always
+returned empty and silently disabled the driver cache, program cache,
+known-pipeline list, shader precompile journal, and pipeline journal
+(issue #6 anyps5.log: 0 recorded, 163 of 163 pipelines missing).
+
+- Load app0/sce_sys/param.json in RendererThread when present, and add a
+  KYTY_TITLE_ID fallback in PipelineCacheTitleId().
+- Guard FileSystem::GetRealFilename() against null g_mount_points so
+  BootLevelMarker() cannot crash in hybrid mode where FileSystem is not
+  initialized.
+- Add KYTY_DRIVER_CACHE_MAX_MB (default 512, clamped 64..3584) and
+  KYTY_PROGRAM_CACHE_MAX_MB (default 512, clamped 64..4096) so Ghost of
+  Yotei's large caches are not discarded at the 512 MB cap.
+
+Combined with KYTY_RT_PIPELINE_THREADS=1 in scripts/run.cmd (matching
+Jetsku/KytyPS5 9b673f58), this avoids concurrent nvgpucomp64.dll builds
+of ~900k-word software RT shaders (~30 GB each) that caused the world
+load freeze and silent exit in issue #1.
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 40 +++++++++++++++----
+ src/hybrid/kytyGpuBridge.cpp                  |  7 ++++
+ src/kernel/fileSystem.cpp                     |  4 +-
+ 3 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 2d3d72c3..0102c09a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -150,7 +150,23 @@ void LinkPixelParameters(bool link, ShaderVertexInputInfo& vertex, const ShaderP
+ }
+ 
+ // Entries from older revisions accumulate in the driver cache; start over beyond this size.
+-constexpr uint64_t MaxDriverCacheFileSize = 512ull * 1024 * 1024;
++// KYTY_DRIVER_CACHE_MAX_MB (default 512, clamped 64..3584: vkGetPipelineCacheData sizes past 4 GiB
++// are refused) raises it per title so large titles like Ghost of Yotei keep their cache across runs.
++uint64_t DriverCacheFileCap() {
++	static const uint64_t cap = [] {
++		uint64_t mb = 512;
++		if (const char* value = std::getenv("KYTY_DRIVER_CACHE_MAX_MB");
++		    value != nullptr && value[0] != '\0') {
++			char*      end    = nullptr;
++			const auto parsed = std::strtoull(value, &end, 10);
++			if (end != value) {
++				mb = std::clamp<uint64_t>(parsed, 64u, 3584u);
++			}
++		}
++		return mb * 1024ull * 1024ull;
++	}();
++	return cap;
++}
+ 
+ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties) {
+ 	constexpr char hex[] = "0123456789abcdef";
+@@ -171,7 +187,12 @@ std::string PipelineCacheTitleId() {
+ 	std::string title_id;
+ 	if ((!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) &&
+ 	    (!Loader::SystemContentParamSfoGetString("CONTENT_ID", &title_id) || title_id.empty())) {
+-		return {};
++		if (const char* env_title = std::getenv("KYTY_TITLE_ID");
++		    env_title != nullptr && env_title[0] != '\0') {
++			title_id = env_title;
++		} else {
++			return {};
++		}
+ 	}
+ 	if (!std::ranges::all_of(title_id, [](unsigned char c) {
+ 		    return std::isalnum(c) != 0 || c == '-' || c == '_';
+@@ -203,14 +224,14 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
+ 
+ // Cache file layout: DriverCacheSignature text, XXH3-64 of the payload, payload
+ // (vkGetPipelineCacheData output). Fills `payload` and returns true only for a complete,
+-// matching file within MaxDriverCacheFileSize.
++// matching file within DriverCacheFileCap().
+ bool ReadDriverCacheFile(const std::filesystem::path& file_path, const std::string& signature,
+                          std::vector<uint8_t>& payload, bool log_invalid) {
+ 	payload.clear();
+ 	const auto   path = Common::PathToString(file_path);
+ 	Common::File file(file_path, Common::File::Mode::Read);
+ 	const auto   file_size = file.IsInvalid() ? 0 : file.Size();
+-	if (file_size < signature.size() + sizeof(uint64_t) || file_size > MaxDriverCacheFileSize) {
++	if (file_size < signature.size() + sizeof(uint64_t) || file_size > DriverCacheFileCap()) {
+ 		file.Close();
+ 		if (log_invalid) {
+ 			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+@@ -5641,7 +5662,7 @@ void PipelineCache::RunListPrepare() {
+ 	                 static_cast<double>(CompileClockNs() - begin) / 1e9, static_cast<double>(shaders_ns) / 1e9,
+ 	                 static_cast<double>(CompileClockNs() - begin - shaders_ns) / 1e9, t.replayed.load(),
+ 	                 t.journal_built.load(), t.prewarm_built.load(), size,
+-	                 size > MaxDriverCacheFileSize ? " (over the 512 MB file cap: the next start discards it)" : "");
++	                 size > DriverCacheFileCap() ? " (over the file cap, KYTY_DRIVER_CACHE_MAX_MB: the next start discards it)" : "");
+ 	std::fflush(nullptr);
+ 	std::_Exit(0);
+ }
+@@ -5937,6 +5958,8 @@ void PipelineCache::InitializeProgramDiskCache() {
+ 	settings.path           = path;
+ 	settings.identity       = ShaderRecompiler::CodegenFingerprint();
+ 	settings.periodic_saves = EnvU64("KYTY_PROGRAM_CACHE_SAVE", 1) != 0;
++	settings.max_file_bytes =
++	    std::clamp<uint64_t>(EnvU64("KYTY_PROGRAM_CACHE_MAX_MB", 512), 64, 4096) * 1024ull * 1024ull;
+ 	const auto& properties  = m_graphics.GetPhysicalDeviceProperties();
+ 	const auto  device      = fmt::format("device {:08x}:{:08x}:{:08x}", properties.vendorID,
+ 	                                      properties.deviceID, properties.driverVersion);
+@@ -6025,7 +6048,7 @@ struct PipelineCache::DriverCacheSaver {
+ 		}
+ 	}
+ 
+-	// WriteDriverCache result of a periodic save skipped for exceeding MaxDriverCacheFileSize.
++	// WriteDriverCache result of a periodic save skipped for exceeding DriverCacheFileCap().
+ 	static constexpr uint64_t WriteOversized = UINT64_MAX;
+ 
+ 	PipelineCache&        cache;
+@@ -6097,12 +6120,13 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+ 	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
+ 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
+-	if (periodic && prefix.size() + payload.size() > MaxDriverCacheFileSize) {
++	const auto max_size = DriverCacheFileCap();
++	if (periodic && prefix.size() + payload.size() > max_size) {
+ 		// The loader rejects such a file and starts over; keep the last file that it accepts.
+ 		// The exit save still writes it, which is what resets an overgrown cache.
+ 		PipelineCacheLog("Vulkan pipeline cache: {} bytes exceed the {} byte cap; periodic saves "
+ 		                 "stop, the exit save still writes it",
+-		                 payload.size(), MaxDriverCacheFileSize);
++		                 payload.size(), max_size);
+ 		return DriverCacheSaver::WriteOversized;
+ 	}
+ 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 039b2d2e..445b18a4 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "common/abi.h"
+ #include "common/emulatorConfig.h"
++#include "common/file.h"
+ #include "common/hostException.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "common/logging/log.h"
+@@ -31,6 +32,7 @@
+ #include "libs/controller.h"
+ #include "libs/padData.h"
+ #include "loader/symbolDatabase.h"
++#include "loader/systemContent.h"
+ #include "loader/timer.h"
+ 
+ #include <SDL3/SDL.h>
+@@ -43,6 +45,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <mutex>
+ #include <set>
+ #include <thread>
+@@ -508,6 +511,10 @@ void RendererThread() {
+ 		subsystems.Initialize<Config::Lifecycle>();
+ 		Config::Load(options);
+ 		subsystems.Initialize<Log::Lifecycle>();
++		const std::filesystem::path param_json = "app0/sce_sys/param.json";
++		if (Common::File::IsFileExisting(param_json)) {
++			Loader::SystemContentLoadParamSfo(param_json);
++		}
+ 		subsystems.Initialize<Loader::Timer::Lifecycle>();
+ 		subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
+ 		subsystems.Initialize<Profiler::Lifecycle>();
+diff --git a/src/kernel/fileSystem.cpp b/src/kernel/fileSystem.cpp
+index 0dafd349..89c1337f 100644
+--- a/src/kernel/fileSystem.cpp
++++ b/src/kernel/fileSystem.cpp
+@@ -408,7 +408,9 @@ void Umount(const std::string& folder_or_point) {
+ }
+ 
+ std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
+-
++	if (g_mount_points == nullptr) {
++		return {};
++	}
+ 	return g_mount_points->ResolvePath(mounted_file_name);
+ }
+ 
+-- 
+2.56.1
+
