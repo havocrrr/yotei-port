@@ -83,7 +83,8 @@ def build_kyty():
     shutil.which("glslangValidator") or tool("glslang")
     output = subprocess.run(f'cmd /s /c ""{bat}" >nul && set"', capture_output=True, text=True, check=True).stdout
     env = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    env |= {"PATH": f"{clang.parent}{os.pathsep}{env['PATH']}", "YOTEI_LLVM_BIN": str(clang.parent), "YOTEI_VCVARS": bat}
+    path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    env |= {path_key: f"{clang.parent}{os.pathsep}{env.get(path_key, '')}", "YOTEI_LLVM_BIN": str(clang.parent), "YOTEI_VCVARS": bat}
     run("cmake", "-S", UP / "kyty", "-B", BUILD / "kyty", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DCMAKE_C_COMPILER={clang.as_posix()}", f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", "-DKYTY_BUILD_LAUNCHER=OFF",
         f"-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}", env=env)

@@ -1,0 +1,150 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches:
+      - ci/windows-build
+  workflow_dispatch:
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and extract Windows toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path toolchain, _dl | Out-Null
+
+          Write-Host "Downloading LLVM 22.1.3..."
+          curl.exe -fsSL -o _dl\llvm.exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.3/LLVM-22.1.3-win64.exe"
+          7z x _dl\llvm.exe -otoolchain\llvm -y | Out-Null
+          if (-not (Test-Path toolchain\llvm\bin\clang-cl.exe) -or -not (Test-Path toolchain\llvm\bin\lld-link.exe)) {
+            throw "LLVM extraction missing clang-cl.exe or lld-link.exe"
+          }
+
+          Write-Host "Downloading WinLibs GCC 15.2.0 POSIX UCRT..."
+          curl.exe -fsSL -o _dl\winlibs.zip "https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-ucrt-r7/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip"
+          7z x _dl\winlibs.zip -otoolchain -y | Out-Null
+          if (-not (Test-Path toolchain\mingw64\bin\gcc.exe) -or -not (Test-Path toolchain\mingw64\bin\g++.exe)) {
+            throw "WinLibs extraction missing gcc.exe or g++.exe"
+          }
+
+          Write-Host "Downloading Ninja 1.13.2..."
+          curl.exe -fsSL -o _dl\ninja.zip "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
+          7z x _dl\ninja.zip -otoolchain\ninja -y | Out-Null
+          if (-not (Test-Path toolchain\ninja\ninja.exe)) {
+            throw "Ninja extraction missing ninja.exe"
+          }
+
+          Write-Host "Downloading glslang 16.7.0..."
+          curl.exe -fsSL -o _dl\glslang.zip "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip"
+          7z x _dl\glslang.zip -otoolchain\glslang -y | Out-Null
+          if (-not (Test-Path toolchain\glslang\bin\glslangValidator.exe) -and -not (Test-Path toolchain\glslang\bin\glslang.exe)) {
+            throw "glslang extraction missing glslangValidator.exe and glslang.exe"
+          }
+
+          Remove-Item -Recurse -Force _dl
+          Write-Host "Toolchain ready."
+
+      - name: Setup upstream AnyPS5 and Kyty with patches
+        shell: pwsh
+        run: python scripts/yotei.py setup
+
+      - name: Build AnyPS5 and Kyty (including kyty_gpu.dll)
+        shell: pwsh
+        run: python scripts/yotei.py build
+
+      - name: Stage Windows distribution artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = @'
+          import pathlib, re, shutil, sys
+
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import yotei
+
+          root = pathlib.Path(".").resolve()
+          dist = root / "dist"
+          if dist.exists():
+              shutil.rmtree(dist)
+          (dist / "libs").mkdir(parents=True, exist_ok=True)
+          (dist / "scripts").mkdir(parents=True, exist_ok=True)
+
+          shutil.copyfile(root / "build/anyps5/core/relinker/relinker.exe", dist / "relinker.exe")
+          shutil.copyfile(root / "build/kyty/kyty_emulator.exe", dist / "kyty_emulator.exe")
+          shutil.copyfile(root / "build/kyty_gpu/kyty_gpu.dll", dist / "kyty_gpu.dll")
+
+          libs = root / "build/anyps5/core/libs/libs"
+          for item in libs.glob("*.prx"):
+              if item.name not in yotei.SHIMS:
+                  shutil.copyfile(item, dist / "libs" / item.name)
+          shutil.copyfile(libs / "libAstroHybridHost.prx", dist / "astrohybrid_host.dll")
+
+          yotei.RUN = dist
+          nids = re.findall(
+              r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"',
+              (root / "upstream/kyty/src/hybrid/kytyGpuNids.inc").read_text(encoding="utf-8"),
+          )
+          for library in yotei.SHIMS:
+              yotei.build_shim(library, [nid for nid, owner in nids if owner == library])
+
+          mingw_bin = root / "toolchain/mingw64/bin"
+          for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
+              shutil.copyfile(mingw_bin / name, dist / name)
+
+          shutil.copyfile(root / "scripts/run.cmd", dist / "run.cmd")
+          shutil.copyfile(root / "scripts/unwrap_self.py", dist / "scripts/unwrap_self.py")
+          shutil.copyfile(root / "scripts/yotei.py", dist / "scripts/yotei.py")
+
+          howto = "\n".join([
+              "Yotei Port (Windows x64) - Issue #1 Fix Build",
+              "",
+              "Included binaries:",
+              "  - relinker.exe           (AnyPS5 relinker; builds GhostOfYotei.exe from your own dump)",
+              "  - kyty_emulator.exe      (KytyPS5 standalone emulator with patch 0013 applied)",
+              "  - kyty_gpu.dll           (Hybrid GPU bridge DLL with patch 0013 applied)",
+              "  - astrohybrid_host.dll   (AnyPS5 hybrid host library)",
+              "  - libs\\*.prx             (AnyPS5 system libraries + Kyty forwarder shims)",
+              "  - libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll",
+              "  - run.cmd                (Configured for PPSA26344 + single-threaded RT builds + disk caches)",
+              "",
+              "Why GhostOfYotei.exe is not pre-included:",
+              "  GhostOfYotei.exe is generated by relinking your own decrypted PS5 dump (eboot.bin).",
+              "  No game files are included in this build.",
+              "",
+              "How to generate GhostOfYotei.exe (no compiler required, only Python 3.10+):",
+              "  1. Open Command Prompt inside this extracted folder.",
+              "  2. Create a junction named app0 pointing at your decrypted PPSA26344 dump folder:",
+              '       icacls . /grant "%USERNAME%:(OI)(CI)F" /q',
+              '       icacls . /setintegritylevel "(OI)(CI)low" /q',
+              '       cmd /c mklink /J app0 "D:\\path\\to\\your\\decrypted\\dump"',
+              "  3. Unwrap eboot.bin and relink it into GhostOfYotei.exe:",
+              '       python -c "import pathlib, sys; sys.path.insert(0, \'scripts\'); import unwrap_self; pathlib.Path(\'eboot.elf\').write_bytes(unwrap_self.unwrap(pathlib.Path(r\'D:\\path\\to\\your\\decrypted\\dump\\eboot.bin\').read_bytes())[0])"',
+              '       relinker.exe --windows --windows-gui --to-intel --registry --sce-module-path "D:\\path\\to\\your\\decrypted\\dump" eboot.elf GhostOfYotei.exe',
+              "       icacls GhostOfYotei.exe /setintegritylevel low /q",
+              "  4. Start the game with:",
+              "       run.cmd",
+              "",
+          ])
+          (dist / "HOW_TO_RUN.txt").write_text(howto, encoding="utf-8")
+
+          print("Staged files in dist/:")
+          for p in sorted(dist.rglob("*")):
+              if p.is_file():
+                  print(f"  {p.relative_to(dist)} ({p.stat().st_size} bytes)")
+          '@
+          $py | python -
+
+      - name: Upload Windows x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yotei-port-win64
+          path: dist
+          retention-days: 30
